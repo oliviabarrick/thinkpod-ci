@@ -10,8 +10,8 @@
 #   publish-image   -- on push to main, build+push sha-<sha>/latest and bump the
 #                      chart's image.tag so Flux (reconcileStrategy: Revision)
 #                      redeploys.
-# IMAGE_NAME and the chart path resolve to the CALLER's repo, so nothing here is
-# app-specific except `slug` (the preview hostname prefix).
+# IMAGE_NAME resolves to the CALLER's repo. Per-app knobs: `slug` (preview host),
+# `chart_path` (chart location in the repo), `dockerfile` (image build file).
 name: build-publish
 
 on:
@@ -25,13 +25,21 @@ on:
           pokemon-team-builder -> pokemon.
         required: true
         type: string
-      chart_dir:
+      chart_path:
         description: >-
-          Chart directory whose values.yaml image.tag is bumped on publish.
-          Defaults to the caller repository name (the charts/<repo> convention).
+          Path (relative to the repo root) of the Helm chart whose
+          values.yaml image.tag is bumped on publish. Defaults to
+          charts/<repo> (the convention); set it to point elsewhere.
         required: false
         type: string
         default: ""
+      dockerfile:
+        description: >-
+          Path (relative to the build context, i.e. the repo root) of the
+          Dockerfile to build. Defaults to Dockerfile at the repo root.
+        required: false
+        type: string
+        default: Dockerfile
 
 env:
   REGISTRY: ghcr.io
@@ -68,6 +76,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          file: ${{ inputs.dockerfile }}
           push: true
           # Full head sha so the tag is stable and unambiguous for the ResourceSet
           # to reference (`sha-<< inputs.sha >>`); no truncation to reconcile.
@@ -132,6 +141,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          file: ${{ inputs.dockerfile }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -141,18 +151,18 @@ jobs:
           chmod +x /usr/local/bin/yq
       - name: Bump chart image tag
         run: |
-          CHART_DIR="${{ inputs.chart_dir }}"
-          CHART_DIR="${CHART_DIR:-${{ github.event.repository.name }}}"
+          CHART_PATH="${{ inputs.chart_path }}"
+          CHART_PATH="${CHART_PATH:-charts/${{ github.event.repository.name }}}"
           TAG="sha-${GITHUB_SHA:0:7}"
           git fetch origin main
           git reset --hard origin/main
-          yq -i ".image.tag = \"${TAG}\"" "charts/${CHART_DIR}/values.yaml"
+          yq -i ".image.tag = \"${TAG}\"" "${CHART_PATH}/values.yaml"
           if git diff --quiet; then
             echo "Tag unchanged, nothing to commit"
           else
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add "charts/${CHART_DIR}/values.yaml"
+            git add "${CHART_PATH}/values.yaml"
             git commit -m "chore: bump image tag to ${TAG}"
             git push origin HEAD:main
           fi
