@@ -1,0 +1,158 @@
+# Reusable workflow: build+push the app's container image and roll it out. This is
+# the boilerplate that every thinkpod app shares -- callers add a ~10-line
+# publish.yml (see README) instead of copy-pasting these jobs. Repo-specific
+# testing (go vet/test/build, WASM, generate checks) stays in each repo's own
+# test.yml and is deliberately NOT here.
+#
+# It renders three jobs, gated by event:
+#   preview-image   -- on a PR labelled `preview`, build+push sha-<head-sha>
+#   preview-comment -- on the same, post/refresh the preview URL comment
+#   publish-image   -- on push to main, build+push sha-<sha>/latest and bump the
+#                      chart's image.tag so Flux (reconcileStrategy: Revision)
+#                      redeploys.
+# IMAGE_NAME and the chart path resolve to the CALLER's repo, so nothing here is
+# app-specific except `slug` (the preview hostname prefix).
+name: build-publish
+
+on:
+  workflow_call:
+    inputs:
+      slug:
+        description: >-
+          Preview host prefix: the per-PR preview is exposed at
+          <slug>-pr-<number>.taylor-barrick.com (matching the thinkpod
+          preview-factory). Often shorter than the repo name, e.g.
+          pokemon-team-builder -> pokemon.
+        required: true
+        type: string
+      chart_dir:
+        description: >-
+          Chart directory whose values.yaml image.tag is bumped on publish.
+          Defaults to the caller repository name (the charts/<repo> convention).
+        required: false
+        type: string
+        default: ""
+
+env:
+  REGISTRY: ghcr.io
+  # Resolves to the calling repository (owner/name) when called.
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  # Build a preview image for PRs labelled `preview`, tagged by the PR *head*
+  # commit (sha-<full-head-sha>). The thinkpod preview-factory deploys exactly
+  # this image for the PR (keyed off the same head sha its
+  # ResourceSetInputProvider exports), so the preview runs the PR's own code.
+  # Gated on the label so only opted-in PRs build/push.
+  preview-image:
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'preview')
+    runs-on: ubuntu-latest
+    concurrency:
+      # One in-flight preview build per PR; a new push supersedes the previous.
+      group: preview-image-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # Check out the PR head commit itself, not the default merge ref, so the
+      # image matches the sha the ResourceSetInputProvider reports for this PR.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          # Full head sha so the tag is stable and unambiguous for the ResourceSet
+          # to reference (`sha-<< inputs.sha >>`); no truncation to reconcile.
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ github.event.pull_request.head.sha }}
+
+  # Post (and keep updated) a sticky comment linking the preview URL on PRs
+  # labelled `preview`. The host must match the one the thinkpod preview-factory
+  # renders for this app -- <slug>-pr-<number>.taylor-barrick.com.
+  preview-comment:
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'preview')
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const number = context.issue.number;
+            const url = `https://${{ inputs.slug }}-pr-${number}.taylor-barrick.com`;
+            const marker = '<!-- preview-env-url -->';
+            const body = [
+              marker,
+              `🌐 **Preview environment:** ${url}`,
+              '',
+              '_Comes up a few minutes after the image builds and Flux reconciles. '
+              + 'Torn down automatically when this PR is closed or the `preview` label is removed._',
+            ].join('\n');
+            const { owner, repo } = context.repo;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number: number,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+            }
+
+  publish-image:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-image-bump
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+      - name: Install yq
+        run: |
+          curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64 -o /usr/local/bin/yq
+          chmod +x /usr/local/bin/yq
+      - name: Bump chart image tag
+        run: |
+          CHART_DIR="${{ inputs.chart_dir }}"
+          CHART_DIR="${CHART_DIR:-${{ github.event.repository.name }}}"
+          TAG="sha-${GITHUB_SHA:0:7}"
+          git fetch origin main
+          git reset --hard origin/main
+          yq -i ".image.tag = \"${TAG}\"" "charts/${CHART_DIR}/values.yaml"
+          if git diff --quiet; then
+            echo "Tag unchanged, nothing to commit"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add "charts/${CHART_DIR}/values.yaml"
+            git commit -m "chore: bump image tag to ${TAG}"
+            git push origin HEAD:main
+          fi
