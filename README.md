@@ -49,15 +49,17 @@ workflow.
 
 ## Access
 
-This repo is private, so its reusable workflows are only callable by other repos
-owned by `oliviabarrick` (Settings -> Actions -> General -> Access:
-"Accessible from repositories owned by the user oliviabarrick"). thinkpod's
-Terraform codifies that access level.
+This repo is **public**, so its reusable workflows are callable by any repo. That
+is what lets both fleet owners' apps -- `oliviabarrick`'s and `skylartaylor`'s --
+call `build-publish.yml`. Its visibility is codified by thinkpod's Terraform
+(`terraform/github` -> the `github_repository.ci` resource). While it was private,
+workflows were only callable by repos owned by the same account, so cross-account
+use wasn't possible -- that's why it was made public.
 
 ## Management
 
 This repo, the callers' `publish.yml`, and the `thinkpod-app`/`thinkpod-preview`
 topics are all managed by the Terraform in
 [`skylartaylor/thinkpod`](https://github.com/skylartaylor/thinkpod) under
-`terraform/github/`. Onboarding a new app is an entry in that module's `apps`
-map.
+`terraform/github/`. Onboarding a new app is an entry in the fleet list
+(`cluster/apps/fleet.yaml`).
