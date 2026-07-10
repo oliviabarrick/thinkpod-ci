@@ -4,14 +4,18 @@
 # testing (go vet/test/build, WASM, generate checks) stays in each repo's own
 # test.yml and is deliberately NOT here.
 #
-# It renders three jobs, gated by event:
-#   preview-image   -- on a PR labelled `preview`, build+push sha-<head-sha>
+# It renders four jobs, gated by event:
+#   preview-label   -- on a PR, auto-apply the `preview` label when the diff touches
+#                      the chart, the Dockerfile, or the app's extra preview_paths
+#                      (so previews no longer need a hand-added label).
+#   preview-image   -- on a preview-worthy PR, build+push sha-<head-sha>
 #   preview-comment -- on the same, post/refresh the preview URL comment
 #   publish-image   -- on push to main, build+push sha-<sha>/latest and bump the
 #                      chart's image.tag so Flux (reconcileStrategy: Revision)
 #                      redeploys.
 # IMAGE_NAME resolves to the CALLER's repo. Per-app knobs: `slug` (preview host),
-# `chart_path` (chart location in the repo), `dockerfile` (image build file).
+# `chart_path` (chart location in the repo), `dockerfile` (image build file),
+# `preview_paths` (extra paths that opt a PR into a preview).
 name: build-publish
 
 on:
@@ -40,6 +44,15 @@ on:
         required: false
         type: string
         default: Dockerfile
+      preview_paths:
+        description: >-
+          Extra space-separated git pathspecs (beyond the chart and the
+          Dockerfile) whose modification in a PR auto-applies the `preview`
+          label and stands up a preview environment. Empty by default, so only
+          chart/Dockerfile changes trigger a preview unless this is set.
+        required: false
+        type: string
+        default: ""
 
 env:
   REGISTRY: ghcr.io
@@ -47,13 +60,74 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  # Build a preview image for PRs labelled `preview`, tagged by the PR *head*
-  # commit (sha-<full-head-sha>). The thinkpod preview-factory deploys exactly
-  # this image for the PR (keyed off the same head sha its
-  # ResourceSetInputProvider exports), so the preview runs the PR's own code.
-  # Gated on the label so only opted-in PRs build/push.
+  # Decide whether a PR should get a preview from the files it changes: the chart
+  # (chart_path, default charts/<repo>), the Dockerfile, and any per-app extra
+  # preview_paths. When it should, apply the `preview` label -- which is what the
+  # thinkpod preview-factory's ResourceSetInputProvider polls on -- and expose a
+  # `preview` output the build/comment jobs below key off in THIS run.
+  #
+  # Why an output and not just the label: a label added with GITHUB_TOKEN does not
+  # spawn a fresh `labeled` workflow run (GitHub's recursion guard), and
+  # github.event is frozen at trigger time, so the same run can't see the label it
+  # just added. The factory polls the label every ~5m so it picks it up regardless;
+  # the jobs here read the output so the preview image/comment don't wait for the
+  # next push. A manually-added `preview` label still works via the || arm below.
+  preview-label:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      preview: ${{ steps.decide.outputs.preview }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so origin/<base> is present for the diff below.
+          fetch-depth: 0
+      - id: decide
+        env:
+          BASE: ${{ github.event.pull_request.base.ref }}
+          CHART: ${{ inputs.chart_path }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          EXTRA: ${{ inputs.preview_paths }}
+        run: |
+          set -euo pipefail
+          # noglob so pathspecs like *.go reach git literally instead of being
+          # expanded against the runner's working directory.
+          set -f
+          CHART="${CHART:-charts/${GITHUB_REPOSITORY##*/}}"
+          changed=$(git diff --name-only "origin/$BASE...HEAD" -- "$CHART" "$DOCKERFILE" $EXTRA)
+          if [ -n "$changed" ]; then
+            echo "preview=true" >> "$GITHUB_OUTPUT"
+            echo "Preview-worthy paths changed:"; echo "$changed"
+          else
+            echo "preview=false" >> "$GITHUB_OUTPUT"
+            echo "No preview-worthy paths changed; not labelling."
+          fi
+      - name: Apply preview label
+        if: steps.decide.outputs.preview == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Ensure the label exists (idempotent; harmless if already present),
+          # then apply it. --add-label errors on a missing label otherwise.
+          gh label create preview --repo "$GITHUB_REPOSITORY" \
+            --color 0e8a16 --description "Per-PR preview environment" 2>/dev/null || true
+          gh pr edit "${{ github.event.pull_request.number }}" \
+            --repo "$GITHUB_REPOSITORY" --add-label preview
+
+  # Build a preview image for preview-worthy PRs, tagged by the PR *head* commit
+  # (sha-<full-head-sha>). The thinkpod preview-factory deploys exactly this image
+  # for the PR (keyed off the same head sha its ResourceSetInputProvider exports),
+  # so the preview runs the PR's own code. Gated on the preview-label output (this
+  # run) or a manually-added `preview` label.
   preview-image:
-    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'preview')
+    needs: preview-label
+    if: >-
+      github.event_name == 'pull_request' &&
+      (needs.preview-label.outputs.preview == 'true' ||
+       contains(github.event.pull_request.labels.*.name, 'preview'))
     runs-on: ubuntu-latest
     concurrency:
       # One in-flight preview build per PR; a new push supersedes the previous.
@@ -82,11 +156,15 @@ jobs:
           # to reference (`sha-<< inputs.sha >>`); no truncation to reconcile.
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ github.event.pull_request.head.sha }}
 
-  # Post (and keep updated) a sticky comment linking the preview URL on PRs
-  # labelled `preview`. The host must match the one the thinkpod preview-factory
+  # Post (and keep updated) a sticky comment linking the preview URL on
+  # preview-worthy PRs. The host must match the one the thinkpod preview-factory
   # renders for this app -- <slug>-pr-<number>.taylor-barrick.com.
   preview-comment:
-    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'preview')
+    needs: preview-label
+    if: >-
+      github.event_name == 'pull_request' &&
+      (needs.preview-label.outputs.preview == 'true' ||
+       contains(github.event.pull_request.labels.*.name, 'preview'))
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
@@ -102,7 +180,7 @@ jobs:
               `🌐 **Preview environment:** ${url}`,
               '',
               '_Comes up a few minutes after the image builds and Flux reconciles. '
-              + 'Torn down automatically when this PR is closed or the `preview` label is removed._',
+              + 'Torn down automatically when this PR is closed._',
             ].join('\n');
             const { owner, repo } = context.repo;
             const comments = await github.paginate(github.rest.issues.listComments, {
