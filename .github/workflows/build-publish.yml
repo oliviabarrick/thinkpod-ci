@@ -152,6 +152,8 @@ jobs:
           context: .
           file: ${{ inputs.dockerfile }}
           push: true
+          cache-from: type=gha,scope=buildkit-${{ inputs.slug }}
+          cache-to: type=gha,mode=max,scope=buildkit-${{ inputs.slug }}
           # Full head sha so the tag is stable and unambiguous for the ResourceSet
           # to reference (`sha-<< inputs.sha >>`); no truncation to reconcile.
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ github.event.pull_request.head.sha }}
@@ -221,6 +223,8 @@ jobs:
           context: .
           file: ${{ inputs.dockerfile }}
           push: true
+          cache-from: type=gha,scope=buildkit-${{ inputs.slug }}
+          cache-to: type=gha,mode=max,scope=buildkit-${{ inputs.slug }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
       - name: Install yq
