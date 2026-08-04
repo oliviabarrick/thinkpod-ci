@@ -15,12 +15,13 @@ A `workflow_call` reusable workflow with three event-gated jobs:
 | job | when | what |
 |---|---|---|
 | `preview-image` | PR labelled `preview` | build+push `ghcr.io/<repo>:sha-<head-sha>` for the per-PR [preview environment](https://github.com/skylartaylor/thinkpod/blob/main/docs/preview-environments.md) |
-| `preview-comment` | PR labelled `preview` | post/refresh a sticky comment linking `https://<slug>-pr-<n>.taylor-barrick.com` |
+| `preview-comment` | PR labelled `preview` | post/refresh a sticky comment linking the preview-factory hostname |
 | `publish-image` | push to `main` | build+push `sha-<sha>` + `latest`, then bump `charts/<repo>/values.yaml`'s `image.tag` and commit (this is what makes Flux redeploy) |
 
-`IMAGE_NAME` and the chart path resolve to the **calling** repo, so the only
-per-repo input is `slug` (the preview hostname prefix, which usually differs from
-the repo name).
+`IMAGE_NAME` and the chart path resolve to the **calling** repo. Pass `slug` for
+the standard preview prefix and `host` for the exact production hostname. Apps
+at `<slug>.taylor-barrick.com` preview at `<slug>-pr-<n>.taylor-barrick.com`;
+custom domains preview at `pr-<n>.<host>`.
 
 ## Usage
 
@@ -41,6 +42,7 @@ jobs:
     secrets: inherit
     with:
       slug: pokemon   # preview host prefix
+      host: pokemon.taylor-barrick.com
 ```
 
 Repo-specific testing (`go vet`/`test`/`build`, WASM, generate checks) stays in
