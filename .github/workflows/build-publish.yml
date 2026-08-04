@@ -13,9 +13,9 @@
 #   publish-image   -- on push to main, build+push sha-<sha>/latest and bump the
 #                      chart's image.tag so Flux (reconcileStrategy: Revision)
 #                      redeploys.
-# IMAGE_NAME resolves to the CALLER's repo. Per-app knobs: `slug` (preview host),
-# `chart_path` (chart location in the repo), `dockerfile` (image build file),
-# `preview_paths` (extra paths that opt a PR into a preview).
+# IMAGE_NAME resolves to the CALLER's repo. Per-app knobs: `slug` and `host`
+# (preview URL), `chart_path` (chart location in the repo), `dockerfile` (image
+# build file), `preview_paths` (extra paths that opt a PR into a preview).
 name: build-publish
 
 on:
@@ -23,12 +23,18 @@ on:
     inputs:
       slug:
         description: >-
-          Preview host prefix: the per-PR preview is exposed at
-          <slug>-pr-<number>.taylor-barrick.com (matching the thinkpod
-          preview-factory). Often shorter than the repo name, e.g.
-          pokemon-team-builder -> pokemon.
+          App slug and standard preview-host prefix. Often shorter than the repo
+          name, e.g. pokemon-team-builder -> pokemon.
         required: true
         type: string
+      host:
+        description: >-
+          Exact production hostname. Standard <slug>.taylor-barrick.com apps use
+          <slug>-pr-<number>.taylor-barrick.com; custom domains use
+          pr-<number>.<host>, matching the thinkpod preview-factory.
+        required: false
+        type: string
+        default: ""
       chart_path:
         description: >-
           Path (relative to the repo root) of the Helm chart whose
@@ -161,7 +167,8 @@ jobs:
 
   # Post (and keep updated) a sticky comment linking the preview URL on
   # preview-worthy PRs. The host must match the one the thinkpod preview-factory
-  # renders for this app -- <slug>-pr-<number>.taylor-barrick.com.
+  # renders for this app: the standard <slug>-pr-<number>.taylor-barrick.com,
+  # or pr-<number>.<host> when the app has a custom production hostname.
   preview-comment:
     needs: preview-label
     if: >-
@@ -173,10 +180,17 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/github-script@v7
+        env:
+          PRODUCTION_HOST: ${{ inputs.host }}
+          SLUG: ${{ inputs.slug }}
         with:
           script: |
             const number = context.issue.number;
-            const url = `https://${{ inputs.slug }}-pr-${number}.taylor-barrick.com`;
+            const standardHost = `${process.env.SLUG}.taylor-barrick.com`;
+            const previewHost = process.env.PRODUCTION_HOST && process.env.PRODUCTION_HOST !== standardHost
+              ? `pr-${number}.${process.env.PRODUCTION_HOST}`
+              : `${process.env.SLUG}-pr-${number}.taylor-barrick.com`;
+            const url = `https://${previewHost}`;
             const marker = '<!-- preview-env-url -->';
             const body = [
               marker,
